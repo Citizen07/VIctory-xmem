@@ -7698,9 +7698,9 @@ fn under_wine() -> bool {
 /// (its output's colour space is HDR10). A flip-model swap chain may
 /// report HDR10 support on an SDR display, and Windows would then convert
 /// the PQ itself. An output that cannot be read (as on WARP, whose swap
-/// chains have none) counts as SDR. `None` under Wine: the output does not
-/// say there (the colour space it gives is not the display's), so the
-/// swap chain's support decides alone.
+/// chains have none) counts as SDR. Says why when it is SDR. `None` under
+/// Wine: the output does not say there (the colour space it gives is not
+/// the display's), so the swap chain's support decides alone.
 fn display_in_hdr(swap_chain: &IDXGISwapChain3) -> Option<bool> {
     if under_wine() {
         return None;
@@ -7713,9 +7713,21 @@ fn display_in_hdr(swap_chain: &IDXGISwapChain3) -> Option<bool> {
             .and_then(|output| output.GetDesc1())
     };
     match desc {
-        Ok(desc) => Some(desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),
+        Ok(desc) if desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 => Some(true),
+        Ok(desc) => {
+            tracing::warn!(
+                space = desc.ColorSpace.0,
+                "HDR: the display is not set to HDR (Windows HDR is off for it): presented as \
+                 SDR (two planes: tone mapped)"
+            );
+            Some(false)
+        }
         Err(e) => {
-            tracing::warn!(error = %e, "HDR: the display's colour space cannot be read: taken as SDR");
+            tracing::warn!(
+                error = %e,
+                "HDR: the display's colour space cannot be read: presented as SDR (two planes: \
+                 tone mapped)"
+            );
             Some(false)
         }
     }
@@ -7751,11 +7763,6 @@ fn set_hdr_space(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
             return;
         }
         if display_in_hdr(swap_chain) == Some(false) {
-            tracing::warn!(
-                space = space.0,
-                "HDR: the display is not set to HDR (Windows HDR is off for it): presented as \
-                 SDR (two planes: tone mapped)"
-            );
             // Back to SDR, should an earlier choice have set HDR10.
             let _ = swap_chain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
             return;
