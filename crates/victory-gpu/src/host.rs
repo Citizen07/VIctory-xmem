@@ -7671,8 +7671,47 @@ pub(crate) fn hdr_shown() -> bool {
     HDR_SHOWN.load(Ordering::Relaxed)
 }
 
+/// Whether this runs under Wine (its `ntdll` exports `wine_get_version`).
+fn under_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows::Win32::System::LibraryLoader::GetProcAddress;
+        // SAFETY: plain lookups in a module every process has loaded.
+        unsafe {
+            GetModuleHandleW(w!("ntdll.dll"))
+                .is_ok_and(|ntdll| GetProcAddress(ntdll, windows::core::s!("wine_get_version")).is_some())
+        }
+    })
+}
+
+/// On Windows, whether the display the swap chain is on is set to HDR
+/// (its output's colour space is HDR10). `None` when that cannot be read.
+/// A flip-model swap chain may report HDR10 support on an SDR display,
+/// and Windows would then convert the PQ itself. Under Wine the output
+/// does not say (the colour space it gives is not the display's), so
+/// there the swap chain's support decides alone.
+fn display_in_hdr(swap_chain: &IDXGISwapChain3) -> Option<bool> {
+    if under_wine() {
+        return None;
+    }
+    // SAFETY: our live swap chain; plain queries.
+    let desc = unsafe {
+        swap_chain
+            .GetContainingOutput()
+            .ok()?
+            .cast::<IDXGIOutput6>()
+            .ok()?
+            .GetDesc1()
+            .ok()?
+    };
+    Some(desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+}
+
 /// With [`hdr`]: the swap chain told its colour space and the display's
-/// luminance, for buffers of `format`. Says what it did.
+/// luminance, for buffers of `format`. Says what it did. It is chosen
+/// when the swap chain is made or resized only: on Windows, turning HDR
+/// on or off or moving the window to another display keeps the last
+/// choice until then.
 fn set_hdr_space(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
     HDR_SHOWN.store(false, Ordering::Relaxed);
     if !hdr() {
@@ -7695,6 +7734,16 @@ fn set_hdr_space(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
                 "HDR: the swap chain cannot present this colour space (it needs an HDR-capable \
                  surface, e.g. gamescope --hdr-enabled): presented as SDR (two planes: tone mapped)"
             );
+            return;
+        }
+        if display_in_hdr(swap_chain) == Some(false) {
+            tracing::warn!(
+                space = space.0,
+                "HDR: the display is not set to HDR (Windows HDR is off for it): presented as \
+                 SDR (two planes: tone mapped)"
+            );
+            // Back to SDR, should an earlier choice have set HDR10.
+            let _ = swap_chain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
             return;
         }
         if let Err(e) = swap_chain.SetColorSpace1(space) {

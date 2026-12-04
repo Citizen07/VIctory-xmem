@@ -13,7 +13,7 @@ use windows::core::{PCSTR, s};
 use crate::host::Host;
 
 const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=4, b0, visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=5, b0, visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
@@ -23,8 +23,12 @@ cbuffer Hdr : register(b0) {
     uint scene_space;
     uint over_space;
     float sdr_white_nits;
-    // 1: the swap chain cannot show HDR10: the blend is tone mapped to sRGB.
+    // 1: the swap chain cannot show HDR10: the scene is tone mapped to sRGB
+    // and the interface goes over it as in SDR.
     uint out_sdr;
+    // 1: the interface plane is read through an _SRGB view, which decodes
+    // it: its colour is linear already.
+    uint over_linear;
 };
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
@@ -57,20 +61,43 @@ float3 nits_pq(float3 nits) {
 float3 srgb_linear(float3 c) {
     return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
 }
+float3 linear_srgb(float3 x) {
+    return x <= 0.0031308 ? x * 12.92 : 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
 // A plane's premultiplied colour in BT.2020 nits, premultiplied still.
-float3 nits_of(float4 c, uint space) {
+// `decoded`: an sRGB plane read through an _SRGB view, linear already.
+float3 nits_of(float4 c, uint space, uint decoded) {
     if (space == 12) {
         return pq_nits(c.rgb);
     }
-    // sRGB, BT.709: the straight colour is decoded, then multiplied again.
-    float3 straight = c.a > 0 ? saturate(c.rgb / c.a) : 0;
-    float3 lin = srgb_linear(straight) * c.a * sdr_white_nits;
+    // sRGB, BT.709. The colour within the plane's coverage is decoded
+    // straight, then multiplied again; what is above it (rgb over alpha,
+    // as an additive glow of alpha 0 has) is added, decoded on its own.
+    float a = saturate(c.a);
+    float3 lin = max(c.rgb, 0);
+    if (decoded == 0) {
+        float3 straight = a > 0 ? min(lin, a) / a : 0;
+        lin = srgb_linear(straight) * a + srgb_linear(saturate(lin - a));
+    }
+    lin *= sdr_white_nits;
     const float3x3 BT709_TO_BT2020 = {
         0.627404, 0.329283, 0.043313,
         0.069097, 0.919540, 0.011362,
         0.016391, 0.088013, 0.895595,
     };
     return mul(BT709_TO_BT2020, lin);
+}
+// BT.2020 nits as sRGB, an sRGB plane's white at 1: up to 0.8 as it is,
+// then a shoulder that reaches 1 slowly.
+float3 sdr_of(float3 nits) {
+    const float3x3 BT2020_TO_BT709 = {
+        1.660491, -0.587641, -0.072850,
+        -0.124550, 1.132900, -0.008349,
+        -0.018151, -0.100579, 1.118730,
+    };
+    float3 x = max(mul(BT2020_TO_BT709, nits) / sdr_white_nits, 0);
+    float3 shoulder = 0.8 + 0.2 * (1 - exp(-(x - 0.8) / 0.2));
+    return saturate(linear_srgb(x <= 0.8 ? x : shoulder));
 }
 // The second plane over the first in HDR10: each in nits by its own color
 // space, blended there, the sum PQ encoded.
@@ -79,19 +106,16 @@ float4 hdr(V v) : SV_Target {
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
     float a = saturate(o.a);
-    float3 nits = nits_of(o, over_space) + nits_of(float4(s.rgb, 1), scene_space) * (1 - a);
+    float3 under = nits_of(float4(s.rgb, 1), scene_space, 0);
+    float3 nits = nits_of(o, over_space, over_linear) + under * (1 - a);
     if (out_sdr != 0) {
-        const float3x3 BT2020_TO_BT709 = {
-            1.660491, -0.587641, -0.072850,
-            -0.124550, 1.132900, -0.008349,
-            -0.018151, -0.100579, 1.118730,
-        };
-        float3 x = max(mul(BT2020_TO_BT709, nits) / sdr_white_nits, 0);
-        // Up to 0.8 as it is, then a shoulder that reaches 1 slowly.
-        float3 shoulder = 0.8 + 0.2 * (1 - exp(-(x - 0.8) / 0.2));
-        x = x <= 0.8 ? x : shoulder;
-        float3 srgb = x <= 0.0031308 ? x * 12.92 : 1.055 * pow(x, 1.0 / 2.4) - 0.055;
-        return float4(saturate(srgb), 1);
+        if (over_space == 12) {
+            return float4(sdr_of(nits), 1);
+        }
+        // Only the scene is tone mapped; the interface goes over it as
+        // `ps` puts it, so it looks as in plain SDR.
+        float3 ui = over_linear != 0 ? linear_srgb(saturate(o.rgb)) : o.rgb;
+        return float4(saturate(ui + sdr_of(under) * (1 - a)), 1);
     }
     return float4(nits_pq(nits), 1);
 }
@@ -111,7 +135,8 @@ pub(crate) struct HdrPlanes {
     pub(crate) scene_space: u32,
     pub(crate) over_space: u32,
     pub(crate) sdr_white_nits: f32,
-    /// The swap chain cannot show HDR10: the blend is tone mapped to sRGB.
+    /// The swap chain cannot show HDR10: the scene is tone mapped to sRGB
+    /// and the interface goes over it as in SDR.
     pub(crate) out_sdr: bool,
 }
 
@@ -130,6 +155,14 @@ pub(crate) fn hdr_order(spaces: [Option<u32>; 2]) -> Option<bool> {
         [_, Some(PQ_SPACE)] => Some(true),
         _ => None,
     }
+}
+
+/// Whether a view of `format` decodes sRGB as it is read.
+fn decodes_srgb(format: DXGI_FORMAT) -> bool {
+    matches!(
+        format,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+    )
 }
 
 /// The nits the white of an sRGB plane is shown at in HDR
@@ -269,13 +302,13 @@ impl Composer {
             (back, back_size),
             rect,
             black,
-            [0; 4],
+            [0; 5],
         )
     }
 
     /// As [`record`](Self::record), for an HDR10 swap chain: the planes are
     /// blended in nits by their color spaces (`how`) and PQ encoded, or,
-    /// with `how.out_sdr`, tone mapped to sRGB. `planes`
+    /// with `how.out_sdr`, the scene tone mapped to sRGB. `planes`
     /// are the scene first, then what goes over it. Needs a composer made
     /// for `DXGI_FORMAT_R10G10B10A2_UNORM`.
     #[allow(clippy::too_many_arguments)]
@@ -301,6 +334,7 @@ impl Composer {
             how.over_space,
             how.sdr_white_nits.to_bits(),
             u32::from(how.out_sdr),
+            u32::from(decodes_srgb(planes[1].1)),
         ];
         // PQ of 0 nits is 0: black around the frame.
         let black = [0.0, 0.0, 0.0, 1.0];
@@ -342,7 +376,7 @@ impl Composer {
             (target, size),
             rect,
             clear,
-            [0; 4],
+            [0; 5],
         )
     }
 
@@ -357,7 +391,7 @@ impl Composer {
         (back, (back_width, back_height)): (&ID3D12Resource, (u32, u32)),
         (left, top, width, height): (u32, u32, u32, u32),
         around: [f32; 4],
-        constants: [u32; 4],
+        constants: [u32; 5],
     ) -> windows::core::Result<()> {
         while self.views.len() <= slot {
             let heap = unsafe {
@@ -406,7 +440,7 @@ impl Composer {
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(pso);
             list.SetGraphicsRootDescriptorTable(0, gpu);
-            list.SetGraphicsRoot32BitConstants(1, 4, constants.as_ptr().cast(), 0);
+            list.SetGraphicsRoot32BitConstants(1, 5, constants.as_ptr().cast(), 0);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
@@ -515,8 +549,10 @@ mod tests {
     }
 
     /// An HDR10 scene of 100 nits grey and an sRGB interface over it of
-    /// nothing, half white (premultiplied) and white, blended in nits and
-    /// read back as PQ; and the same tone mapped to sRGB.
+    /// nothing, half white (premultiplied), white and an additive glow
+    /// (alpha 0), blended in nits and read back as PQ; and the same with
+    /// the scene tone mapped to sRGB. The interface is in an 8-bit format
+    /// and in its _SRGB twin, whose view decodes it.
     #[test]
     fn blends_an_srgb_interface_over_an_hdr10_scene_in_nits() {
         let Some(host) = crate::host::host() else {
@@ -524,116 +560,148 @@ mod tests {
             return;
         };
         let ten = DXGI_FORMAT_R10G10B10A2_UNORM;
-        let eight = DXGI_FORMAT_R8G8B8A8_UNORM;
         let white = 203.0;
         let grey = pq(100.0) as f32;
-        let mut compositor = Composer::new(host, ten).unwrap();
-        for out_sdr in [false, true] {
-            let list = host.new_list().unwrap();
-            let scene = target(host, 1, ten);
-            let over = target(host, 3, eight);
-            let output = target(host, 3, ten);
-            let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
-            let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-            let cmds = &list.list;
-            // SAFETY: an open list of ours; live textures.
-            let pixels: [u32; 3] = unsafe {
-                cmds.ClearRenderTargetView(
-                    host.rtv(Some(&scene), None),
-                    &[grey, grey, grey, 1.0],
-                    None,
-                );
-                let over_rtv = host.rtv(Some(&over), None);
-                let colors = [
-                    [0.0, 0.0, 0.0, 0.0],
-                    [0.5, 0.5, 0.5, 0.5],
-                    [1.0, 1.0, 1.0, 1.0],
-                ];
-                for (i, color) in colors.iter().enumerate() {
-                    let rect = windows::Win32::Foundation::RECT {
-                        left: i as i32,
-                        right: i as i32 + 1,
-                        top: 0,
-                        bottom: 1,
-                    };
-                    cmds.ClearRenderTargetView(over_rtv, color, Some(&[rect]));
-                }
-                cmds.ResourceBarrier(&[
-                    crate::host::transition(&scene, rt, read),
-                    crate::host::transition(&over, rt, read),
-                ]);
-                compositor
-                    .record_hdr(
-                        host,
-                        0,
-                        cmds,
-                        [(&scene, ten), (&over, eight)],
-                        HdrPlanes {
-                            scene_space: PQ_SPACE,
-                            over_space: 0,
-                            sdr_white_nits: white,
-                            out_sdr,
-                        },
-                        &output,
-                        (3, 1),
-                        (0, 0, 3, 1),
-                    )
-                    .unwrap();
-                cmds.ResourceBarrier(&[crate::host::transition(
-                    &output,
-                    rt,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                )]);
-                let (buffer, footprint) =
-                    crate::capture::read_back(&host.device, cmds, &output).unwrap();
-                list.close();
-                host.execute(&[&list]);
-                host.device.GetDeviceRemovedReason().unwrap();
-                let mut mapped = std::ptr::null_mut();
-                buffer.Map(0, None, Some(&mut mapped)).unwrap();
-                let start = mapped.cast::<u8>().add(footprint.Offset as usize);
-                let bytes = std::slice::from_raw_parts(start, 12);
-                let pixels = [0, 1, 2]
-                    .map(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()));
-                buffer.Unmap(0, None);
-                pixels
-            };
-            let red = pixels.map(|p| f64::from(p & 1023) / 1023.0);
-            // Grey stays grey: red, green and blue alike.
-            for p in pixels {
-                let [r, g, b] = [0, 10, 20].map(|s| (p >> s) & 1023);
-                assert!(
-                    r.abs_diff(g) <= 1 && r.abs_diff(b) <= 1,
-                    "not grey: {pixels:x?}"
-                );
-            }
-            let expected = if out_sdr {
-                // 100 / 203 nits of white, sRGB encoded; 151.5 / 203 and
-                // 1 run into the shoulder above 0.8.
-                let srgb = |x: f64| 1.055 * x.powf(1.0 / 2.4) - 0.055;
-                let shoulder = |x: f64| {
-                    if x <= 0.8 {
-                        x
-                    } else {
-                        0.8 + 0.2 * (1.0 - (-(x - 0.8) / 0.2).exp())
-                    }
-                };
-                [100.0, 151.5, 203.0].map(|n: f64| srgb(shoulder(n / 203.0)))
+        let srgb = |x: f64| {
+            if x <= 0.003_130_8 {
+                x * 12.92
             } else {
-                // Nothing over the scene; half of white (101.5 nits) and
-                // half the scene; white.
-                [pq(100.0), pq(101.5 + 50.0), pq(203.0)]
-            };
-            // The scene's PQ is decoded by the card's `pow`, about 1% off in
-            // nits at 100; sRGB's steeper slope there makes that 3 steps.
-            let steps = if out_sdr { 4.0 } else { 2.0 };
-            for (actual, expected) in red.iter().zip(expected) {
-                assert!(
-                    (actual - expected).abs() <= steps / 1023.0,
-                    "out_sdr={out_sdr}: {red:?}, expected {expected:?}"
+                1.055 * x.powf(1.0 / 2.4) - 0.055
+            }
+        };
+        let linear = |c: f64| {
+            if c <= 0.040_45 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let mut compositor = Composer::new(host, ten).unwrap();
+        for eight in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB] {
+            for out_sdr in [false, true] {
+                let list = host.new_list().unwrap();
+                let scene = target(host, 1, ten);
+                let over = target(host, 4, eight);
+                let output = target(host, 4, ten);
+                let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                let cmds = &list.list;
+                // SAFETY: an open list of ours; live textures.
+                let pixels: [u32; 4] = unsafe {
+                    cmds.ClearRenderTargetView(
+                        host.rtv(Some(&scene), None),
+                        &[grey, grey, grey, 1.0],
+                        None,
+                    );
+                    let over_rtv = host.rtv(Some(&over), None);
+                    let colors = [
+                        [0.0, 0.0, 0.0, 0.0],
+                        [0.5, 0.5, 0.5, 0.5],
+                        [1.0, 1.0, 1.0, 1.0],
+                        [0.25, 0.25, 0.25, 0.0],
+                    ];
+                    for (i, color) in colors.iter().enumerate() {
+                        let rect = windows::Win32::Foundation::RECT {
+                            left: i as i32,
+                            right: i as i32 + 1,
+                            top: 0,
+                            bottom: 1,
+                        };
+                        cmds.ClearRenderTargetView(over_rtv, color, Some(&[rect]));
+                    }
+                    cmds.ResourceBarrier(&[
+                        crate::host::transition(&scene, rt, read),
+                        crate::host::transition(&over, rt, read),
+                    ]);
+                    compositor
+                        .record_hdr(
+                            host,
+                            0,
+                            cmds,
+                            [(&scene, ten), (&over, eight)],
+                            HdrPlanes {
+                                scene_space: PQ_SPACE,
+                                over_space: 0,
+                                sdr_white_nits: white,
+                                out_sdr,
+                            },
+                            &output,
+                            (4, 1),
+                            (0, 0, 4, 1),
+                        )
+                        .unwrap();
+                    cmds.ResourceBarrier(&[crate::host::transition(
+                        &output,
+                        rt,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    let (buffer, footprint) =
+                        crate::capture::read_back(&host.device, cmds, &output).unwrap();
+                    list.close();
+                    host.execute(&[&list]);
+                    host.device.GetDeviceRemovedReason().unwrap();
+                    let mut mapped = std::ptr::null_mut();
+                    buffer.Map(0, None, Some(&mut mapped)).unwrap();
+                    let start = mapped.cast::<u8>().add(footprint.Offset as usize);
+                    let bytes = std::slice::from_raw_parts(start, 16);
+                    let pixels = [0, 1, 2, 3]
+                        .map(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()));
+                    buffer.Unmap(0, None);
+                    pixels
+                };
+                let red = pixels.map(|p| f64::from(p & 1023) / 1023.0);
+                // Grey stays grey: red, green and blue alike.
+                for p in pixels {
+                    let [r, g, b] = [0, 10, 20].map(|s| (p >> s) & 1023);
+                    assert!(
+                        r.abs_diff(g) <= 1 && r.abs_diff(b) <= 1,
+                        "not grey: {pixels:x?}"
+                    );
+                }
+                // What the interface's cleared values are, as sRGB and as
+                // light: an _SRGB target keeps them linear.
+                let decoded = eight == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+                let glow = 0.25;
+                let expected = if out_sdr {
+                    // 100 / 203 nits of white is below the shoulder, so the
+                    // scene is only sRGB encoded; the interface goes over
+                    // it as in SDR: white is white.
+                    let under = srgb(100.0 / 203.0);
+                    let enc = |c: f64| if decoded { srgb(c) } else { c };
+                    [
+                        under,
+                        (enc(0.5) + under * 0.5).min(1.0),
+                        1.0,
+                        (enc(glow) + under).min(1.0),
+                    ]
+                } else {
+                    // Nothing over the scene; half of white (101.5 nits)
+                    // and half the scene; white; the glow added to the
+                    // scene.
+                    let lin = |c: f64| if decoded { c } else { linear(c) };
+                    [
+                        pq(100.0),
+                        pq(101.5 + 50.0),
+                        pq(203.0),
+                        pq(100.0 + lin(glow) * f64::from(white)),
+                    ]
+                };
+                // The scene's PQ is decoded by the card's `pow`, about 1% off
+                // in nits at 100; sRGB's steeper slope there makes that 3
+                // steps. An _SRGB target rounds what it keeps to 8 bits.
+                let steps = if out_sdr { 4.0 } else { 2.0 };
+                for (actual, expected) in red.iter().zip(expected) {
+                    assert!(
+                        (actual - expected).abs() <= steps / 1023.0,
+                        "format={} out_sdr={out_sdr}: {red:?}, expected {expected:?}",
+                        eight.0
+                    );
+                }
+                eprintln!(
+                    "HDR display-plane readback (format={}, out_sdr={out_sdr}): {red:?}",
+                    eight.0
                 );
             }
-            eprintln!("HDR display-plane readback (out_sdr={out_sdr}): {red:?}");
         }
     }
 
