@@ -146,9 +146,11 @@ pub(crate) const PQ_SPACE: u32 = 12;
 /// With HDR on, which of two presented planes is the scene and which goes
 /// over it, from their color spaces (`spaces`, as the title gave them): the
 /// one in HDR10 (PQ) is the scene and an sRGB one is the interface over it,
-/// whichever order the title lists them in. `None` when neither is HDR10:
-/// then the second is over the first, as in SDR. `true` in the answer:
-/// the planes are swapped (the first plane is drawn over the second).
+/// whichever order the title lists them in. When both are HDR10, the
+/// first is the scene and the second goes over it, each decoded from PQ.
+/// `None` when neither is HDR10: then the second is over the first, as in
+/// SDR. `true` in the answer: the planes are swapped (the first plane is
+/// drawn over the second).
 pub(crate) fn hdr_order(spaces: [Option<u32>; 2]) -> Option<bool> {
     match spaces {
         [Some(PQ_SPACE), _] => Some(false),
@@ -167,13 +169,25 @@ fn decodes_srgb(format: DXGI_FORMAT) -> bool {
 
 /// The nits the white of an sRGB plane is shown at in HDR
 /// (`VICTORY_HDR_UI_NITS`, 203 by default, the reference white of
-/// ITU-R BT.2408).
+/// ITU-R BT.2408). A value that is not a number from 10 to 1000 is
+/// warned about once and taken as 203.
 pub(crate) fn sdr_white_nits() -> f32 {
-    std::env::var("VICTORY_HDR_UI_NITS")
-        .ok()
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .filter(|v| (10.0..=1000.0).contains(v))
-        .unwrap_or(203.0)
+    static NITS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *NITS.get_or_init(|| {
+        let Ok(v) = std::env::var("VICTORY_HDR_UI_NITS") else {
+            return 203.0;
+        };
+        match v.trim().parse::<f32>() {
+            Ok(n) if (10.0..=1000.0).contains(&n) => n,
+            _ => {
+                tracing::warn!(
+                    value = v,
+                    "VICTORY_HDR_UI_NITS is not a number of nits from 10 to 1000: 203 used"
+                );
+                203.0
+            }
+        }
+    })
 }
 
 pub(crate) struct Composer {

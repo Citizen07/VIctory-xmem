@@ -239,6 +239,10 @@ fn png(width: u32, height: u32, raw: &[u8]) -> Vec<u8> {
 /// presented planes are saved as `plane<i>-<frame>.png` in `VICTORY_PLANE_SHOT_DIR` (their top
 /// 8 bits as stored, not tone mapped), and each channel's least, mean and
 /// most logged with the share of pixels whose alpha is not 0.
+///
+/// Diagnostic only: it reads the planes back and waits for the card while
+/// the presenter is borrowed, stalling that frame's present. Do not copy
+/// this into a path that runs every frame.
 pub(crate) fn plane_shot(
     host: &crate::host::Host,
     frame: u64,

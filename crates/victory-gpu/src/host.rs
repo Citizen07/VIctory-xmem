@@ -7641,13 +7641,22 @@ pub(crate) fn hdr() -> bool {
 }
 
 /// The most nits the title was told the display shows (`VICTORY_HDR_NITS`,
-/// finite and above 0: the same rule the title's side uses).
+/// finite and above 0: the same rule the title's side uses). Another value
+/// is warned about and taken as 1000.
 pub(crate) fn hdr_nits() -> f32 {
-    std::env::var("VICTORY_HDR_NITS")
-        .ok()
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(1000.0)
+    let Ok(v) = std::env::var("VICTORY_HDR_NITS") else {
+        return 1000.0;
+    };
+    match v.trim().parse::<f32>() {
+        Ok(n) if n.is_finite() && n > 0.0 => n,
+        _ => {
+            tracing::warn!(
+                value = v,
+                "VICTORY_HDR_NITS is not a finite number of nits above 0: 1000 used"
+            );
+            1000.0
+        }
+    }
 }
 
 /// The colour space a swap chain of `format` presents in with [`hdr`].
@@ -7678,18 +7687,20 @@ fn under_wine() -> bool {
         use windows::Win32::System::LibraryLoader::GetProcAddress;
         // SAFETY: plain lookups in a module every process has loaded.
         unsafe {
-            GetModuleHandleW(w!("ntdll.dll"))
-                .is_ok_and(|ntdll| GetProcAddress(ntdll, windows::core::s!("wine_get_version")).is_some())
+            GetModuleHandleW(w!("ntdll.dll")).is_ok_and(|ntdll| {
+                GetProcAddress(ntdll, windows::core::s!("wine_get_version")).is_some()
+            })
         }
     })
 }
 
 /// On Windows, whether the display the swap chain is on is set to HDR
-/// (its output's colour space is HDR10). `None` when that cannot be read.
-/// A flip-model swap chain may report HDR10 support on an SDR display,
-/// and Windows would then convert the PQ itself. Under Wine the output
-/// does not say (the colour space it gives is not the display's), so
-/// there the swap chain's support decides alone.
+/// (its output's colour space is HDR10). A flip-model swap chain may
+/// report HDR10 support on an SDR display, and Windows would then convert
+/// the PQ itself. An output that cannot be read (as on WARP, whose swap
+/// chains have none) counts as SDR. `None` under Wine: the output does not
+/// say there (the colour space it gives is not the display's), so the
+/// swap chain's support decides alone.
 fn display_in_hdr(swap_chain: &IDXGISwapChain3) -> Option<bool> {
     if under_wine() {
         return None;
@@ -7698,13 +7709,16 @@ fn display_in_hdr(swap_chain: &IDXGISwapChain3) -> Option<bool> {
     let desc = unsafe {
         swap_chain
             .GetContainingOutput()
-            .ok()?
-            .cast::<IDXGIOutput6>()
-            .ok()?
-            .GetDesc1()
-            .ok()?
+            .and_then(|output| output.cast::<IDXGIOutput6>())
+            .and_then(|output| output.GetDesc1())
     };
-    Some(desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+    match desc {
+        Ok(desc) => Some(desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),
+        Err(e) => {
+            tracing::warn!(error = %e, "HDR: the display's colour space cannot be read: taken as SDR");
+            Some(false)
+        }
+    }
 }
 
 /// With [`hdr`]: the swap chain told its colour space and the display's
